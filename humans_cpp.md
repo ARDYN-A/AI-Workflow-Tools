@@ -171,3 +171,689 @@ For additional containers, `std::priority_queue` serves the highest-priority ele
 Ask who owns the data, what happens at the limit, and whether retrying after failure could repeat an action. Document the answers a caller needs. Check warnings, exercise both success and failure, and measure a representative workload before claiming a speed improvement. A fixed array of strings fixes the number of strings. Assigning longer text to one string can still require more memory.
 
 **Practice.** Change the slot to overwrite an unread entry. Rewrite the promise and the test first. Decide whether the caller should be told that a replacement occurred.
+
+## Runnable examples
+
+Start with the first four. The shorter reference programs that follow cover specialized topics. Each program is independent. Copy each labeled file in a group into the same directory. Keep assertions enabled. A successful run exits silently.
+
+For a single source file, build and run it as follows, substituting its filename. Use C++23 for the port parser. Multi-file commands appear with their examples.
+
+```sh
+clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread labels.cpp -o example
+./example
+```
+
+### Count labels and borrow the sorted names
+
+The map counts labels and already visits them in key order. Borrow the nonempty keys directly. The test gives the map unsorted input and checks the exact output order, duplicate count, and empty-input case.
+
+**labels.cpp**
+
+```cpp
+#include <array>
+#include <cassert>
+#include <map>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using Labels = std::span<const std::string>;
+std::map<std::string, int> tally(Labels labels) {
+    std::map<std::string, int> counts;
+    for (const auto& label : labels) ++counts[label];
+    return counts;
+}
+
+int main() {
+    const std::array<std::string, 4> input{"red", "", "blue", "red"};
+    const auto counts = tally(input);
+    std::vector<std::string_view> names;
+    for (const auto& entry : counts) {
+        if (!entry.first.empty()) names.push_back(entry.first);
+    }
+    const std::vector<std::string_view> expected{"blue", "red"};
+    assert(names == expected);
+    assert(counts.at("red") == 2 && counts.at("blue") == 1);
+    assert(tally({}).empty());
+}
+```
+
+### Read a port number
+
+C++23. Parse the whole string and check the range before converting. Compare 65535, 65536, and a number followed by an unexpected letter. Each failure gives the caller a reason.
+
+**port.cpp**
+
+```cpp
+#include <cassert>
+#include <charconv>
+#include <cstdint>
+#include <expected>
+#include <string_view>
+#include <system_error>
+
+enum class ParseError { bad_text, outside_range };
+struct Port {
+    std::uint16_t number;
+    bool operator==(const Port&) const = default;
+};
+
+[[nodiscard]] std::expected<Port, ParseError> parse_port(std::string_view text) {
+    if (text.empty()) return std::unexpected(ParseError::bad_text);
+    unsigned value{};
+    const char* end = text.data() + text.size();
+    const auto [next, error] = std::from_chars(text.data(), end, value);
+    if (next != end || error == std::errc::invalid_argument)
+        return std::unexpected(ParseError::bad_text);
+    if (error == std::errc::result_out_of_range || value == 0 || value > 65535)
+        return std::unexpected(ParseError::outside_range);
+    return Port{static_cast<std::uint16_t>(value)};
+}
+
+int main() {
+    assert(parse_port("1") == Port{1});
+    assert(parse_port("65535") == Port{65535});
+    assert(parse_port("65536").error() == ParseError::outside_range);
+    assert(parse_port("0").error() == ParseError::outside_range);
+    assert(parse_port("12x").error() == ParseError::bad_text);
+    assert(parse_port("").error() == ParseError::bad_text);
+}
+```
+
+### Apply edits after transferring ownership
+
+An editor can move its document to a new owner. Appending, clearing, and inspecting it have distinct meanings. The old editor rejects edits after the transfer. This example uses a separate allocation to teach transfer; a plain string member suffices when the document always stays inside its editor.
+
+**edits.cpp**
+
+```cpp
+#include <cassert>
+#include <memory>
+#include <string>
+#include <utility>
+#include <variant>
+
+struct Append { std::string text; };
+struct Clear {};
+using Edit = std::variant<Append, Clear>;
+
+struct Apply {
+    std::string& document;
+    void operator()(const Append& edit) const { document += edit.text; }
+    void operator()(Clear) const { document.clear(); }
+};
+
+class Editor {
+public:
+    explicit Editor(std::string text)
+        : text_(std::make_unique<std::string>(std::move(text))) {}
+    Editor(Editor&&) noexcept = default;
+    Editor& operator=(Editor&&) noexcept = default;
+    Editor(const Editor&) = delete;
+    Editor& operator=(const Editor&) = delete;
+    bool apply(const Edit& edit) {
+        if (!text_) return false; // This editor transferred ownership.
+        std::visit(Apply{*text_}, edit);
+        return true;
+    }
+    const std::string* inspect() const noexcept { return text_.get(); }
+private:
+    std::unique_ptr<std::string> text_;
+};
+
+int main() {
+    Editor first{"draft"};
+    Editor second{std::move(first)};
+    const bool transferred = first.inspect() == nullptr;
+    const bool old_accepted = first.apply(Clear{});
+    const bool appended = second.apply(Append{"!"});
+    assert(transferred && !old_accepted && appended);
+    assert(*second.inspect() == "draft!");
+    const bool cleared = second.apply(Clear{});
+    assert(cleared && second.inspect()->empty());
+}
+```
+
+### Close and drain a bounded work queue
+
+This queue holds at most three pending jobs in the test. Fill it before starting the worker so the overflow check is repeatable. Close it with jobs pending, drain it, and compare every returned ID with the accepted sequence. Closing an empty queue must also let the worker finish. Submitting after closure must fail even when space is available.
+
+**drain.cpp**
+
+```cpp
+#include <cstddef>
+#include <vector>
+#include <cassert>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <queue>
+#include <thread>
+
+class Jobs {
+    const std::size_t capacity_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::queue<int> items_;
+    bool closed_{};
+public:
+    explicit Jobs(std::size_t capacity) : capacity_(capacity) {}
+
+    bool submit(int item) {
+        {
+            std::lock_guard lock(mutex_);
+            if (closed_ || items_.size() >= capacity_) return false;
+            items_.push(item);
+        }
+        changed_.notify_one();
+        return true;
+    }
+    std::optional<int> take() {
+        std::unique_lock lock(mutex_);
+        changed_.wait(lock, [&] { return closed_ || !items_.empty(); });
+        if (items_.empty()) return std::nullopt;
+        const int item = items_.front();
+        items_.pop();
+        return item;
+    }
+    void close() {
+        {
+            std::lock_guard lock(mutex_);
+            closed_ = true;
+        }
+        changed_.notify_all();
+    }
+};
+
+int main() {
+    const std::vector<int> batch{17, 0, 9};
+    for (const bool fill : {false, true}) {
+        Jobs jobs(batch.size());
+        std::vector<int> expected;
+        if (fill) {
+            for (const int id : batch) {
+                const bool accepted = jobs.submit(id);
+                assert(accepted);
+                expected.push_back(id);
+            }
+            const bool accepted_overflow = jobs.submit(41);
+            assert(!accepted_overflow);
+        }
+
+        jobs.close();
+        std::vector<int> received;
+        std::jthread worker([&] {
+            while (const auto id = jobs.take()) received.push_back(*id);
+        });
+        worker.join();
+        const bool accepted_after_close = jobs.submit(42);
+        assert(!accepted_after_close);
+        assert(received == expected);
+    }
+}
+```
+
+### Choose a container by the operation
+
+Read each blank-line group as a separate comparison: deduplicate and count, sort keys, undo a removal, take the largest first, transfer a list node, or store flags. The last two vectors show how braces change the meaning of construction.
+
+**collections.cpp**
+
+```cpp
+#include <bitset>
+#include <cassert>
+#include <deque>
+#include <list>
+#include <map>
+#include <queue>
+#include <set>
+#include <stack>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+int main() {
+    std::unordered_set<int> seen;
+    std::unordered_map<int, int> attempts;
+    for (int id : {7, 7, 3}) {
+        seen.insert(id);
+        ++attempts[id];
+    }
+    std::set<int> sorted(seen.begin(), seen.end());
+    assert(*sorted.begin() == 3 && attempts.at(7) == 2);
+    std::multimap<int, int> by_priority{{1, 7}, {1, 3}};
+    std::multiset<int> priorities{1, 1};
+    assert(by_priority.count(1) == priorities.count(1));
+
+    std::deque<int> pending{3};
+    pending.push_front(7);
+    std::stack<int> undo;
+    undo.push(pending.front());
+    pending.pop_front();
+    assert(undo.top() == 7 && pending.front() == 3);
+    std::priority_queue<int> largest_first;
+    largest_first.push(3);
+    largest_first.push(7);
+    assert(largest_first.top() == 7);
+
+    std::list<int> ready{7}, finished;
+    const int* address = &ready.front();
+    finished.splice(finished.end(), ready, ready.begin());
+    assert(ready.empty() && &finished.front() == address);
+    std::bitset<8> fixed_flags;
+    fixed_flags.set(3);
+    std::vector<bool> growing_flags(8);
+    growing_flags[3] = true;
+    assert(fixed_flags.test(3) && growing_flags[3]);
+    const std::vector<int> repeated(3, 7), literal{3, 7};
+    assert(repeated.size() == 3 && literal.size() == 2);
+}
+```
+
+### Check a capacity at build time
+
+Compute a fixed budget, constrain the allowed number types, and forward an argument while preserving a reference to the original value. The static checks cover the limit, one beyond it, and the return type.
+
+**capacity.cpp**
+
+```cpp
+#include <array>
+#include <cassert>
+#include <concepts>
+#include <limits>
+#include <type_traits>
+#include <utility>
+
+consteval unsigned kibibytes(unsigned n) {
+    if (n > 64) throw "capacity exceeds this example's budget";
+    return n * 1024u;
+}
+template<class T> requires std::unsigned_integral<T>
+constexpr bool fits(T size) {
+    if constexpr (std::numeric_limits<T>::max() <= kibibytes(1)) return true;
+    else return size <= kibibytes(1);
+}
+
+template<class Function, class Argument>
+decltype(auto) invoke_once(Function&& action, Argument&& arg) {
+    return std::forward<Function>(action)(std::forward<Argument>(arg));
+}
+
+int main() {
+    constexpr std::array<unsigned char, kibibytes(1)> page{};
+    static_assert(fits(page.size()) && !fits(1025u));
+    static_assert(fits(static_cast<unsigned char>(255)));
+    int used{};
+    auto access = [](int& value) -> int& { return value; };
+    static_assert(std::is_same_v<decltype(invoke_once(access, used)), int&>);
+    invoke_once(access, used) = 7;
+    assert(used == 7);
+}
+```
+
+### Store a reporting callback
+
+A callback keeps its destination alive. A virtual operation chooses where to write, an optional extra field retains its type, and an invalid amount is recorded and rethrown. The test checks that the failed write preserves the total.
+
+**report.cpp**
+
+```cpp
+#include <any>
+#include <cassert>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <utility>
+
+struct Output {
+    virtual ~Output() = default;
+    virtual void write(int value) = 0;
+};
+struct Total final : Output {
+    int sum{};
+    void write(int value) override { sum += value; }
+};
+int double_value(int x) { return 2 * x; }
+void checked_write(Output& out, int amount) {
+    if (amount < 0) throw std::invalid_argument("negative amount");
+    out.write(amount);
+}
+int main() {
+    auto total = std::make_shared<Total>();
+    std::function<void(int)> later = [total](int n) { checked_write(*total, n); };
+    std::shared_ptr<Output> output = total;
+    total.reset();
+    int (*convert)(int) = &double_value;
+    const std::pair<int, int> entry{1, 4};
+    later(convert(entry.second));
+    const auto* result = dynamic_cast<const Total*>(output.get());
+    assert(result && result->sum == 8);
+
+    std::any extra = std::string{"paid"};
+    assert(std::any_cast<int>(&extra) == nullptr);
+    auto row = std::tuple{entry.first, result->sum, std::any_cast<std::string>(extra)};
+    assert(std::get<2>(row) == "paid");
+    bool recorded = false;
+    try {
+        try { later(-1); }
+        catch (const std::invalid_argument&) { recorded = true; throw; }
+    } catch (const std::invalid_argument&) {
+        assert(recorded && result->sum == 8);
+    }
+}
+```
+
+### Coordinate a two-phase batch
+
+Follow the order: announce readiness, grant permission, transfer one unit under two locks, request a stop between phases, and collect the reply. Each waiting tool illustrates a different promise. A real two-variable transfer usually needs only the locks.
+
+**batch.cpp**
+
+```cpp
+#include <atomic>
+#include <barrier>
+#include <cassert>
+#include <future>
+#include <latch>
+#include <mutex>
+#include <semaphore>
+#include <thread>
+
+int main() {
+    std::mutex first, second;
+    int left = 1, right = 0;
+    std::latch ready(1);
+    std::binary_semaphore permit(0);
+    std::barrier phase(2);
+    std::promise<int> reply;
+    auto result = reply.get_future();
+    std::jthread worker([&](std::stop_token stop) {
+        ready.count_down();
+        permit.acquire();
+        {
+            std::scoped_lock lock(first, second);
+            --left;
+            ++right;
+        }
+        phase.arrive_and_wait();
+        phase.arrive_and_wait();
+        reply.set_value(stop.stop_requested() ? 0 : 1);
+    });
+    ready.wait();
+    permit.release();
+    phase.arrive_and_wait();
+    worker.request_stop();
+    phase.arrive_and_wait();
+    assert(result.get() == 0);
+    worker.join();
+    assert(left == 0 && right == 1);
+}
+```
+
+### Pause and resume one calculation
+
+One caller owns the suspended calculation and the integer it changes. The first advance pauses, the second completes, and a third declines to resume. No additional thread is needed.
+
+**pause.cpp**
+
+```cpp
+#include <cassert>
+#include <coroutine>
+#include <exception>
+
+struct Step {
+    struct promise_type;
+    using Handle = std::coroutine_handle<promise_type>;
+    struct promise_type {
+        Step get_return_object() { return Step{Handle::from_promise(*this)}; }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        std::suspend_always final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept { std::terminate(); }
+    };
+    explicit Step(Handle handle) : handle_(handle) {}
+    Step(const Step&) = delete;
+    ~Step() { handle_.destroy(); }
+    bool advance() {
+        if (handle_.done()) return false;
+        handle_.resume();
+        return true;
+    }
+private:
+    Handle handle_;
+};
+
+Step count_twice(int& count) {
+    ++count;
+    co_await std::suspend_always{};
+    ++count;
+}
+int main() {
+    int count{};
+    auto step = count_twice(count);
+    assert(count == 0);
+    const bool first = step.advance();
+    assert(first && count == 1);
+    const bool second = step.advance();
+    assert(second && count == 2);
+    assert(!step.advance());
+}
+```
+
+### Summarize a small sample
+
+Generate eight values in a fixed memory budget, inspect a filtered view, compute a mean, and format a report in memory. The assertions use the promised range rather than assuming different libraries generate identical digits.
+
+**summary.cpp**
+
+```cpp
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <format>
+#include <memory_resource>
+#include <numeric>
+#include <random>
+#include <ranges>
+#include <regex>
+#include <sstream>
+#include <string>
+#include <vector>
+
+int main() {
+    std::array<std::byte, 1024> storage{};
+    std::pmr::monotonic_buffer_resource pool(storage.data(), storage.size(),
+                                            std::pmr::null_memory_resource());
+    std::pmr::vector<int> samples(&pool);
+    samples.reserve(8);
+    std::mt19937 engine(7);
+    std::uniform_int_distribution<int> digit(0, 9);
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 8; ++i) samples.push_back(digit(engine));
+    const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+    assert(elapsed.count() >= 0);
+
+    auto even = samples | std::views::filter([](int n) { return n % 2 == 0; })
+                        | std::views::transform([](int n) { return n * n; });
+    for (int squared : even) assert(squared >= 0 && squared <= 64);
+    const int total = std::accumulate(samples.begin(), samples.end(), 0);
+    const double mean = static_cast<double>(total) / samples.size();
+    assert(std::isfinite(mean) && mean >= 0 && mean <= 9);
+    const std::chrono::year_month_day day{std::chrono::year{2024},
+                                          std::chrono::February, std::chrono::day{29}};
+    assert(day.ok());
+    auto path = std::filesystem::path{"reports"} / "summary.txt";
+    std::ostringstream text;
+    text << std::format("count={} total={}", samples.size(), total);
+    assert(path.filename() == "summary.txt");
+    assert(std::regex_match(text.str(), std::regex{"count=8 total=[0-9]+"}));
+    const std::u8string symbol = u8"é";
+    assert(symbol.size() == 2);
+}
+```
+
+### Control the lifetime of one scratch value
+
+At this level the programmer must provide aligned storage and arrange destruction. Compare a process-wide count with per-thread numbering. The last check exercises a checked access to an empty vector.
+
+**scratch.cpp**
+
+```cpp
+#include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <memory>
+#include <new>
+#include <stdexcept>
+#include <vector>
+
+unsigned next_local_id() {
+    thread_local unsigned next{};
+    return ++next;
+}
+
+int main() {
+    static std::atomic<unsigned> processed{};
+    processed.fetch_add(1, std::memory_order_relaxed);
+    assert(processed.load() == 1);
+    const auto first = next_local_id();
+    const auto second = next_local_id();
+    assert(first == 1 && second == 2);
+
+    alignas(int) std::byte slot[sizeof(int)];
+    int* value = ::new (slot) int{42};
+    assert(*value == 42);
+    std::destroy_at(value);
+
+    std::vector<int> empty;
+    bool rejected{};
+    try { (void)empty.at(0); }
+    catch (const std::out_of_range&) { rejected = true; }
+    assert(rejected);
+}
+```
+
+### Separate a C interface from C++ implementation
+
+The header can be read by either language. The C++ interface supplies a default overload and a named choice about report detail. The byte round trip verifies a local representation. A portable file format would also need a specified byte order.
+
+**wire.h**
+
+```cpp
+#ifndef WIRE_H
+#define WIRE_H
+#ifdef __cplusplus
+extern "C" {
+#endif
+unsigned wire_version(void);
+#ifdef __cplusplus
+}
+#endif
+#endif
+```
+
+**wire.c**
+
+```c
+#include "wire.h"
+unsigned wire_version(void) { return 1u; }
+```
+
+**format.hpp**
+
+```cpp
+#ifndef PACKET_FORMAT_HPP
+#define PACKET_FORMAT_HPP
+#include <cstdint>
+namespace packet {
+inline constexpr unsigned version = 1;
+enum class Detail { brief, full };
+unsigned fields(Detail detail);
+unsigned fields(); // The default report contains only its summary.
+}
+#endif
+```
+
+**format.cpp**
+
+```cpp
+#include "format.hpp"
+namespace packet {
+unsigned fields(Detail detail) {
+    unsigned count{};
+    switch (detail) {
+    case Detail::full:
+        ++count; // The full report also includes the summary.
+        [[fallthrough]];
+    case Detail::brief:
+        ++count;
+    }
+    return count;
+}
+unsigned fields() { return fields(Detail::brief); }
+}
+```
+
+**wire_main.cpp**
+
+```cpp
+#include "format.hpp"
+#include "wire.h"
+#include <array>
+#include <bit>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+
+int main() {
+    assert(wire_version() == packet::version);
+    assert(packet::fields() == 1 && packet::fields(packet::Detail::full) == 2);
+    using Bytes = std::array<std::byte, sizeof(std::uint32_t)>;
+    const auto bytes = std::bit_cast<Bytes>(std::uint32_t{42});
+    // Reading the representation through unsigned char is permitted.
+    // Its first byte is machine-dependent, so compare two local views.
+    const std::uint32_t local = 42;
+    const auto* first = reinterpret_cast<const unsigned char*>(&local);
+    assert(*first == std::to_integer<unsigned char>(bytes[0]));
+    assert(std::bit_cast<std::uint32_t>(bytes) == 42);
+}
+```
+
+```sh
+clang -std=c17 -c wire.c -o wire.o
+clang++ -std=c++20 format.cpp wire_main.cpp wire.o -o example
+./example
+```
+
+### Export one calculation from a module
+
+Export exactly one function, import it in a separate file, and check the result at build time. Compile the module interface before its caller.
+
+**units.cppm**
+
+```cpp
+export module units;
+export constexpr int minutes_per_hour() { return 60; }
+```
+
+**units_main.cpp**
+
+```cpp
+import units;
+int main() { static_assert(minutes_per_hour() == 60); }
+```
+
+With a compiler supporting C++20 named modules, use its module build procedure. These commands worked with an installation of Clang that supports them. Use the same compiler for both steps.
+
+```sh
+clang++ -std=c++20 --precompile units.cppm -o units.pcm
+clang++ -std=c++20 -fprebuilt-module-path=. units_main.cpp units.pcm -o example
+./example
+```
+
+**Features to recognize and usually avoid.** The examples use a joined worker for predictable lifetime in place of detaching it, a variant to keep track of which value is present in place of a raw union, and an atomic counter for shared increments. A volatile variable does not provide that coordination. The byte and storage examples isolate the rare cases for deliberate conversion of an address or manual object construction.
